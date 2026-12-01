@@ -34,7 +34,8 @@ to date.
 ## Features
 
 - **Automatic naming** after the first reply and then every `checkEveryTurns`
-  user turns (default 4).
+  user turns (default 4). Titles are persisted when the session ends — the
+  extension leaves a running session's journal alone (see below).
 - **Structured format** out of the box — date, type, topic, progress — fully
   configurable.
 - **Language aware**: `nameLanguage: "auto"` follows the language you write in.
@@ -146,31 +147,58 @@ characters and the `｜` separator inside fields are normalized.
    The child process is marked with `ZOT_SESSION_NAMER_DISABLE=1` so the
    extension does not recurse. The model is asked for
    `{"type": ..., "topic": ..., "progress": ...}` as strict JSON.
-4. The result is composed with `nameFormat` and persisted by appending one
-   record to the active session JSONL:
+4. The result is composed with `nameFormat` and stored as one
+   `{"type":"rename","explicit":true,...}` record in the session JSONL — the
+   same record zot writes when you press `r` in `/sessions`.
 
-   ```json
-   {"type":"rename","explicit":true,"title":"2026-12-01｜Fix｜…","source":"session-namer"}
-   ```
+   **When it is written matters.** zot keeps its own write offset for the
+   session journal and appends without `O_APPEND`. A record written by another
+   process while zot still owns the file is overwritten by zot's next record,
+   and if that record is shorter it can leave a corrupt partial line. So:
 
-   This is the same record zot writes when you press `r` in `/sessions`
-   (plus an informational `source` field, which zot ignores). zot reads rename
-   records when the picker opens, so the new title is visible immediately.
+   - While a live zot has the file open, the title is **queued** and the note
+     says `session name → … (saved on exit)`.
+   - On `session_end` (exit, `/new`, `/clear`, switching sessions) and
+     `shutdown`, the queued title is appended, verified, and retried. The
+     record is then the last line in the journal and survives.
+   - Sessions not held open by any zot process (for example via `backfill.py`)
+     are renamed immediately.
 
 The extension never reads credentials itself and never rewrites the session
-file; it only appends complete lines with `O_APPEND`.
+file; it only appends complete lines, and only when the host is done writing.
+
+## Backfill existing sessions
+
+`backfill.py` applies the same naming logic to every session already on disk:
+
+```bash
+./backfill.py --dry-run     # preview titles, write nothing
+./backfill.py               # name every non-empty session
+./backfill.py --alias tidy-birch --force   # one session, overwrite its title
+```
+
+Empty sessions and titles you set yourself are skipped unless `--force` is
+used. **Sessions currently open in a running zot are skipped** (on Linux the
+script checks `/proc`), because a title written now would be overwritten by
+zot's next message. Close those sessions, then rerun the script; `--allow-open`
+forces a write but is unsafe for the reason above.
 
 ## Requirements and limitations
 
 - zot 0.4.x with extension protocol v1 (events and `session_alias`).
 - Python 3.9+, standard library only.
+- A generated title appears in `/sessions` once the session ends: zot 0.4.x has
+  no extension frame for renaming, and an external append to a live journal is
+  overwritten by the host (and may corrupt a partial line). While the session
+  runs, the title is shown as a note and queued.
+- A hard crash (`SIGKILL`) before `session_end` loses a queued title; run
+  `backfill.py` afterwards if you want it back.
 - Sessions started with `--no-session`, RPC sessions, and continuous host
   conversations have no named transcript file, so renaming is skipped there.
 - Sessions opened with `--session PATH` outside `$ZOT_HOME/sessions/` are found
   through `ZOT_SESSION_FILE` when the host exposes it.
 - The running TUI header does not display session titles; the generated name is
-  shown as a note and in `/sessions`. This is a zot UI behavior, not a
-  limitation of the extension.
+  shown as a note and in `/sessions` after the session closes.
 - Current zot has no extension frame for renaming a session, hence the
   append-a-rename-record approach. If such a frame is added, it is a one-line
   change in `apply_title`.
@@ -183,6 +211,8 @@ zot ext logs session-namer -f     # stderr of the extension
 
 - **Nothing happens**: confirm the extension is enabled with `zot ext list`;
   restart zot after installing.
+- **The title is not in `/sessions` while the session is running**: expected;
+  it is queued until the session ends. The note already shows the name.
 - **“no persisted session file”**: the session runs with `--no-session`, or the
   host did not expose an alias/path.
 - **Titles are English while I write Chinese**: check `nameLanguage`; `auto`

@@ -5,8 +5,14 @@ Listens to zot lifecycle events, keeps a rolling digest of the
 conversation, and (after the first turn and then every
 ``checkEveryTurns`` user turns) asks a model for a short summary of
 what the session is about. The result is composed with ``nameFormat``
-and persisted as a ``rename`` record in the active session file, which
-is what zot's session picker shows as the session title.
+and persisted as a ``rename`` record in the session file, which is what
+zot's session picker shows as the title.
+
+zot 0.4.x keeps its own write offset for the session journal, so an
+external record appended to a file the host still writes would be
+overwritten (and could leave a corrupt line). While a live zot holds the
+file open the title is queued instead, and written on ``session_end`` /
+``shutdown``; a session that just finished is renamed immediately.
 
 Wire protocol: newline-delimited JSON on stdin/stdout (see
 docs/extensions.md). stdout carries protocol frames only; logs go to
@@ -82,7 +88,9 @@ STATE = {
     "auto_locked": False,   # a human (or another tool) named this session
     "generating": False,
     "pending": False,
+    "pending_force": False,
     "turn_active": False,
+    "pending_title": "",
 }
 STATE_LOCK = threading.Lock()
 TIMER = {"handle": None}
@@ -222,8 +230,7 @@ def find_session_file(session_id, alias, cwd):
 
 
 def append_title(path, title):
-    """Append one atomic rename record. zot owns the file; O_APPEND + a
-    single short write keeps the record self-contained."""
+    """Append one atomic rename record."""
     rec = json.dumps(
         {
             "type": "rename",
@@ -242,6 +249,104 @@ def append_title(path, title):
         os.close(fd)
 
 
+def writer_is_open(path):
+    """True when a live zot process holds this session file open.
+
+    zot keeps its own file offset and writes there without O_APPEND, so an
+    external rename record written at EOF is overwritten (and can leave a
+    corrupt partial line) as soon as zot writes its next record. Only append
+    when zot owns no open handle to the file.
+
+    On systems without /proc we cannot prove the file is closed, so we
+    conservatively report it as open and defer the write to session_end.
+    """
+    if not os.path.isdir("/proc"):
+        return True
+    try:
+        target = os.path.realpath(path)
+    except Exception:
+        return True
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except Exception:
+        return True
+    me = os.getpid()
+    for pid in pids:
+        if int(pid) == me:
+            continue
+        try:
+            exe = os.path.basename(os.readlink("/proc/%s/exe" % pid))
+        except Exception:
+            continue
+        if exe != "zot":
+            continue
+        fddir = "/proc/%s/fd" % pid
+        try:
+            fds = os.listdir(fddir)
+        except Exception:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(os.path.join(fddir, fd))
+            except Exception:
+                continue
+            if not link.endswith(".jsonl"):
+                continue
+            if os.path.realpath(link) == target:
+                return True
+    return False
+
+
+def last_record_is(path, title):
+    """True when the file's last non-empty line is our rename record."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 8192))
+            chunk = f.read()
+    except Exception:
+        return False
+    lines = [line for line in chunk.split(b"\n") if line.strip()]
+    if not lines:
+        return False
+    try:
+        rec = json.loads(lines[-1].decode("utf-8", "replace"))
+    except Exception:
+        return False
+    return rec.get("type") == "rename" and rec.get("title") == title
+
+
+def repair_tail(path):
+    """Drop a corrupt trailing line (a partial record left by an overwrite).
+
+    Only called at safe points, never while zot may be mid-write.
+    """
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception:
+        return
+    end = len(data)
+    while end > 0:
+        start = data.rfind(b"\n", 0, end - 1) + 1
+        line = data[start:end].strip()
+        if not line:
+            break
+        try:
+            json.loads(line.decode("utf-8", "replace"))
+            break
+        except Exception:
+            end = start
+    if end < len(data):
+        try:
+            with open(path, "r+b") as f:
+                f.truncate(end)
+            log("trimmed corrupt tail from %s" % path)
+        except Exception as exc:
+            log("trim %s failed: %s" % (path, exc))
+
+
 # --------------------------------------------------------------------------
 # transcript digest
 
@@ -256,7 +361,7 @@ def clip(text, limit):
 def short_field(text, limit):
     """Keep a title field to its first clause so verbose models stay tidy."""
     text = str(text or "").strip()
-    text = re.split(r"[；;，,。.！!？?\n]", text)[0]
+    text = re.split(r"[；;，,。！？\n]", text)[0]
     text = text.strip(" \"'`。.")
     if not text:
         return ""
@@ -641,6 +746,25 @@ def apply_title(title, manual=False):
     with STATE_LOCK:
         if title == STATE["last_title"]:
             return True, title
+    if writer_is_open(path):
+        # The live host will overwrite anything written at EOF with its next
+        # record, so hold the title until session_end.
+        with STATE_LOCK:
+            STATE["pending_title"] = title
+            STATE["last_title"] = title
+            STATE["last_named_turn"] = STATE["user_turns"]
+            if manual:
+                STATE["auto_locked"] = True
+        log("queued title %r until the session ends (%s)" % (title, path))
+        if CFG.get("notifyOnRename", True):
+            emit(
+                {
+                    "type": "notify",
+                    "level": "info",
+                    "message": "session name → " + title + " (saved on exit)",
+                }
+            )
+        return True, title
     try:
         append_title(path, title)
     except Exception as exc:
@@ -649,12 +773,68 @@ def apply_title(title, manual=False):
     with STATE_LOCK:
         STATE["last_title"] = title
         STATE["last_named_turn"] = STATE["user_turns"]
+        STATE["pending_title"] = ""
         if manual:
             STATE["auto_locked"] = True
     log("renamed session to %r (%s)" % (title, path))
     if CFG.get("notifyOnRename", True):
         emit({"type": "notify", "level": "info", "message": "session name → " + title})
     return True, title
+
+
+DEFERRED = []
+
+
+def flush_pending(reason):
+    """Write a queued title once the host no longer writes the journal."""
+    with STATE_LOCK:
+        title = STATE.get("pending_title") or ""
+        session_id = STATE["session_id"]
+        alias = STATE["session_alias"]
+        cwd = STATE["cwd"]
+    if not title:
+        return True
+    ok = _flush_title(title, session_id, alias, cwd, reason)
+    with STATE_LOCK:
+        if ok and STATE.get("pending_title") == title:
+            STATE["pending_title"] = ""
+        elif not ok:
+            DEFERRED.append((title, session_id, alias, cwd))
+    return ok
+
+
+def flush_deferred(reason):
+    while DEFERRED:
+        title, session_id, alias, cwd = DEFERRED[0]
+        if not _flush_title(title, session_id, alias, cwd, reason):
+            return
+        DEFERRED.pop(0)
+
+
+def _flush_title(title, session_id, alias, cwd, reason):
+    path = ""
+    for attempt in range(3):
+        path = find_session_file(session_id, alias, cwd)
+        if path:
+            break
+        if attempt < 2:
+            time.sleep(0.3)
+    if not path:
+        log("pending title %r has no session file (%s)" % (title, reason))
+        return False
+    for attempt in range(4):
+        try:
+            append_title(path, title)
+        except Exception as exc:
+            log("pending append to %s failed: %s" % (path, exc))
+            return False
+        time.sleep(0.12)
+        if last_record_is(path, title):
+            log("persisted queued title %r (%s)" % (title, reason))
+            return True
+        repair_tail(path)
+    log("could not persist queued title %r yet (%s)" % (title, reason))
+    return False
 
 
 def heuristic_apply(session_id):
@@ -670,6 +850,7 @@ def generate(force):
     with STATE_LOCK:
         if STATE["generating"]:
             STATE["pending"] = True
+            STATE["pending_force"] = STATE["pending_force"] or force
             return
         if not STATE["session_id"]:
             return
@@ -684,7 +865,7 @@ def generate(force):
             if STATE["session_id"] != session_id:
                 return
         if parts:
-            apply_title(compose_title(parts), manual=force)
+            apply_title(compose_title(parts), manual=False)
         else:
             heuristic_apply(session_id)
     except Exception as exc:
@@ -693,9 +874,11 @@ def generate(force):
         with STATE_LOCK:
             STATE["generating"] = False
             rerun = STATE["pending"]
+            rerun_force = STATE["pending_force"]
             STATE["pending"] = False
+            STATE["pending_force"] = False
         if rerun:
-            schedule(1.0, lambda: generate(False))
+            schedule(1.0, lambda: generate(rerun_force))
 
 
 def start_generate(force):
@@ -791,6 +974,7 @@ def handle_event(msg):
     if event == "session_start":
         handle_session_start(msg)
     elif event == "session_end":
+        flush_pending("session_end")
         with STATE_LOCK:
             STATE["session_id"] = ""
             STATE["entries"] = []
@@ -799,6 +983,7 @@ def handle_event(msg):
             STATE["last_title"] = ""
             STATE["auto_locked"] = False
             STATE["turn_active"] = False
+            STATE["pending_title"] = ""
     elif event == "user_prompt_submit":
         text = msg.get("text")
         if isinstance(text, str) and text.strip():
@@ -848,11 +1033,14 @@ def handle_tool(msg):
     title = args.get("title") if isinstance(args, dict) else ""
     ok, result = apply_title(title, manual=True)
     if ok:
+        with STATE_LOCK:
+            queued = bool(STATE.get("pending_title")) and STATE["pending_title"] == result
+        suffix = " (applied when this session ends)" if queued else ""
         emit(
             {
                 "type": "tool_result",
                 "id": msg.get("id"),
-                "content": [{"type": "text", "text": "Session renamed to: " + result}],
+                "content": [{"type": "text", "text": "Session renamed to: " + result + suffix}],
             }
         )
     else:
@@ -878,7 +1066,7 @@ def main():
         {
             "type": "hello",
             "name": EXT_NAME,
-            "version": "1.0.0",
+            "version": "1.1.0",
             "capabilities": ["commands", "tools", "events"],
         }
     )
@@ -952,6 +1140,8 @@ def main():
             if msg.get("name") == "rename_session":
                 handle_tool(msg)
         elif mtype == "shutdown":
+            flush_pending("shutdown")
+            flush_deferred("shutdown")
             emit({"type": "shutdown_ack"})
             return
 

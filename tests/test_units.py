@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -63,9 +66,91 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(parts["topic"], "a")
         self.assertEqual(parts["progress"], "进行中")
 
+    def test_keeps_dots_in_technical_topics(self):
+        parts = sn.parse_json_object(
+            '{"type":"Fix","topic":"brew.env 迁至 XDG","progress":"进行中。"}'
+        )
+        self.assertEqual(parts["topic"], "brew.env 迁至 XDG")
+        self.assertEqual(parts["progress"], "进行中")
+
     def test_rejects_garbage(self):
         self.assertIsNone(sn.parse_json_object("no json here"))
         self.assertIsNone(sn.parse_json_object('{"type":"Fix"}'))
+
+
+class TailTest(unittest.TestCase):
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        self.rec = json.dumps(
+            {"type": "rename", "explicit": True, "title": "T", "source": "session-namer"},
+            separators=(",", ":"),
+        )
+
+    def tearDown(self):
+        os.unlink(self.path)
+
+    def test_last_record_is(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"type":"meta","meta":{}}\n')
+            f.write(self.rec + "\n")
+        self.assertTrue(sn.last_record_is(self.path, "T"))
+        self.assertFalse(sn.last_record_is(self.path, "other"))
+
+    def test_repair_drops_corrupt_tail_only(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('{"type":"meta","meta":{}}\n')
+            f.write(self.rec + "\n")
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write("GARBAGE")
+        sn.repair_tail(self.path)
+        lines = Path(self.path).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[-1], self.rec)
+        self.assertEqual(len(lines), 2)
+
+
+class DeferTest(unittest.TestCase):
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        self.saved = (sn.CFG, dict(sn.STATE), os.environ.get("ZOT_SESSION_FILE"), sn.writer_is_open)
+        sn.CFG = dict(sn.DEFAULTS)
+        sn.CFG["notifyOnRename"] = False
+        os.environ["ZOT_SESSION_FILE"] = self.path
+        sn.writer_is_open = lambda path: True
+        sn.STATE.update(
+            {
+                "session_id": "id1",
+                "session_alias": "",
+                "cwd": "/tmp",
+                "user_turns": 0,
+                "last_title": "",
+                "pending_title": "",
+            }
+        )
+
+    def tearDown(self):
+        sn.CFG, state, env_path, sn.writer_is_open = self.saved
+        sn.STATE.clear()
+        sn.STATE.update(state)
+        if env_path is None:
+            os.environ.pop("ZOT_SESSION_FILE", None)
+        else:
+            os.environ["ZOT_SESSION_FILE"] = env_path
+        os.unlink(self.path)
+
+    def test_open_session_is_queued(self):
+        ok, title = sn.apply_title("queued title")
+        self.assertTrue(ok)
+        self.assertEqual(title, "queued title")
+        self.assertEqual(sn.STATE["pending_title"], "queued title")
+        self.assertEqual(Path(self.path).read_text(encoding="utf-8"), "")
+
+    def test_flush_writes_when_session_ends(self):
+        sn.apply_title("queued title")
+        self.assertTrue(sn.flush_pending("test"))
+        self.assertTrue(sn.last_record_is(self.path, "queued title"))
+        self.assertEqual(sn.STATE["pending_title"], "")
 
 
 class HeuristicTest(unittest.TestCase):
