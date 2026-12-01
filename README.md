@@ -1,6 +1,7 @@
 # zot-session-namer
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![ci](https://github.com/dodorz/zot-session-namer/actions/workflows/ci.yml/badge.svg)](https://github.com/dodorz/zot-session-namer/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![zot extension](https://img.shields.io/badge/zot-extension-8a2be2.svg)](https://github.com/patriceckhart/zot)
 
