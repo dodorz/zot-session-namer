@@ -1,0 +1,22 @@
+{
+  "model": "inherit",
+  "thinkingLevel": "inherit",
+  "timeZone": "auto",
+  "checkEveryTurns": 4,
+  "nameFormat": "{date}｜{type}｜{topic}｜{progress}",
+  "types": [
+    "Feature",
+    "Design",
+    "Fix",
+    "Optimization",
+    "Release",
+    "Exploration",
+    "Documentation",
+    "Research"
+  ],
+  "nameLanguage": "auto",
+  "nameOnFirstTurn": true,
+  "maxTranscriptChars": 8000,
+  "timeoutSeconds": 90,
+  "notifyOnRename": true
+}
