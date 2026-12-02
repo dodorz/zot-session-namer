@@ -12,20 +12,29 @@ Instead of a session being remembered by its first prompt, it gets a name that
 tells you at a glance what it was about:
 
 ```text
-2026-12-01｜Fix｜SSH密钥密码反复询问｜排查中
-2026-12-01｜Feature｜zot会话自动命名扩展｜已完成
-2026-12-01｜Research｜pgvector vs sqlite-vec｜结论待定
+2026-02-11｜Feature｜Retry logic for uploads｜in progress
+2026-03-04｜Fix｜Flaky login redirect｜done
+2026-04-19｜Research｜Queue vs cron for jobs｜open question
 ```
 
 zot's session picker (`/sessions`) shows it right after the alias:
 
 ```text
-[test-rename] 2026-12-01｜Fix｜SSH密钥密码反复询问｜排查中
+[quiet-meadow] 2026-02-11｜Feature｜Retry logic for uploads｜in progress
 ```
+
+With `nameFormat` changed and `nameLanguage: "Chinese"`, titles come out like:
+
+```text
+2026-05-02｜Fix｜图片上传偶发超时｜排查中
+```
+
+`{date}` is filled in when the title is generated, so the dates above are
+arbitrary. The examples are illustrative, not captured output.
 
 ## Why
 
-zot already gives every session a stable alias (`chatty-lake`) and falls back to
+zot already gives every session a stable alias (`brave-pond`) and falls back to
 the first user prompt as a title. After a long session that first prompt no
 longer describes the work: you debugged for two hours, but the picker still says
 "hi". This extension summarizes the conversation and keeps a structured title up
@@ -75,6 +84,23 @@ To uninstall:
 ```bash
 zot ext remove session-namer
 ```
+
+### Windows and Python on `PATH`
+
+The manifest launches the interpreter by bare name, not the script file:
+
+```json
+"exec": "python3",
+"args": ["session_namer.py"]
+```
+
+zot resolves a bare `exec` through `PATH` (and, on Windows, `PATHEXT`), so no
+shebang and no executable bit is involved — neither of which Windows has.
+This repo ships `python3` because that is the name that exists on macOS, Linux,
+and Cygwin/MSYS. On Windows, **change `exec` to `python`** (the python.org
+installer provides `python.exe` but usually no `python3.exe`), or use `py` if
+that is what resolves on your machine. `args` paths are resolved from the
+extension directory, so `session_namer.py` needs no adjustment.
 
 ## Usage
 
@@ -174,7 +200,7 @@ file; it only appends complete lines, and only when the host is done writing.
 ```bash
 ./backfill.py --dry-run     # preview titles, write nothing
 ./backfill.py               # name every non-empty session
-./backfill.py --alias tidy-birch --force   # one session, overwrite its title
+./backfill.py --alias quiet-meadow --force  # one session, overwrite its title
 ```
 
 Empty sessions and titles you set yourself are skipped unless `--force` is

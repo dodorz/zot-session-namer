@@ -36,6 +36,27 @@ PLUGIN_SOURCE = "session-namer"  # marks rename records written by us
 SEND_LOCK = threading.Lock()
 
 
+def configure_stdio():
+    """Force UTF-8 on the protocol streams.
+
+    Windows gives a process pipes in the console code page (cp1252, cp936,
+    ...), so a title containing ``｜`` or CJK text makes ``sys.stdout.write``
+    raise ``UnicodeEncodeError`` and kills the frame stream. Reconfigured
+    streams stay UTF-8 on macOS/Linux, and the guard keeps very old Python
+    versions (no ``reconfigure``) working.
+
+    ``newline="\\n"`` matters too: the default text-mode writer translates
+    ``\\n`` to ``\\r\\n`` on Windows, which would put CRLF inside protocol
+    frames. Frames must be one object per LF-terminated line.
+    """
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+
 def emit(obj):
     line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     with SEND_LOCK:
@@ -1060,13 +1081,14 @@ def handle_tool(msg):
 
 def main():
     global CFG
+    configure_stdio()
     disabled = os.environ.get("ZOT_SESSION_NAMER_DISABLE") == "1"
 
     emit(
         {
             "type": "hello",
             "name": EXT_NAME,
-            "version": "1.1.0",
+            "version": "1.1.1",
             "capabilities": ["commands", "tools", "events"],
         }
     )

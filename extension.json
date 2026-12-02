@@ -1,7 +1,8 @@
 {
   "name": "session-namer",
-  "version": "1.1.0",
-  "exec": "./session_namer.py",
+  "version": "1.1.1",
+  "exec": "python3",
+  "args": ["session_namer.py"],
   "language": "python",
   "description": "summarize the session and give it a readable, structured title",
   "enabled": true
